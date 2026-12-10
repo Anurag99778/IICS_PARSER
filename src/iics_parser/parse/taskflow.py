@@ -363,10 +363,28 @@ class _Graph:
         return None
 
     def step_nodes(self) -> List[ET.Element]:
-        return [
-            el for el in self.body.iter()
-            if _tag(el) in ("eventContainer", "assignment", "decision", "throw")
-        ]
+        """Every node that could become a step, for the unreachable sweep.
+
+        A ``<service>`` has to be in here. It is the most common step there is,
+        and one the link graph never reaches - a task left wired to nothing
+        after an edit - was dropped from the analysis altogether rather than
+        listed at the end, taking its mapping and that mapping's
+        transformations with it.
+
+        A service that is the protected activity of an ``<eventContainer>`` is
+        excluded, because the container already yields it as one step and
+        would otherwise report it twice.
+        """
+        out: List[ET.Element] = []
+        for el in self.body.iter():
+            tag = _tag(el)
+            if tag in ("eventContainer", "assignment", "decision", "throw"):
+                out.append(el)
+            elif tag == "service":
+                parent = self.parent.get(id(el))
+                if parent is None or _tag(parent) != "eventContainer":
+                    out.append(el)
+        return out
 
     # -- step construction -----------------------------------------------
 
@@ -421,10 +439,14 @@ def _parse_service(el: ET.Element, branch: str, depth: int, on_error: str) -> St
         pname = param.get("name", "")
 
         if pname == "Task Name":
-            value = _param_value(param)
-            # Command tasks reuse "Task Name" for the step label, not an asset.
-            if value.startswith(("mct_", "fit_", "m_", "tf_")):
-                step.task_name = value
+            # Command and file-watch steps reuse "Task Name" for the step
+            # label rather than an asset, so not every value here is a
+            # reference. Which is which cannot be told from the name: an
+            # earlier prefix test guessed, and guessed wrong for every task
+            # named mt_*, silently unlinking 52 mapping tasks in one package.
+            # The value is recorded as written and :mod:`build` decides,
+            # because only it knows what the package actually contains.
+            step.task_name = _param_value(param)
             continue
 
         if pname == "taskField":

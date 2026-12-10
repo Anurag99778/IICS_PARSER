@@ -169,6 +169,37 @@ class Transformation:
 
 
 @dataclass
+class WebService:
+    """A business service (``bs_*.BSERVICE``) a mapping calls mid-stream.
+
+    A mapping reaches an external REST or SOAP endpoint through a business
+    service, not through a source/target adapter, so the connection it uses is
+    named nowhere in the mapping graph - the graph only shows a Hierarchy
+    transformation handing over a request document. Reading the business
+    service is the only way these endpoints reach the analysis, and in an
+    outbound package they are most of the integration.
+    """
+
+    name: str
+    conn_name: str = ""
+    conn_type: str = ""
+    service_type: str = ""      # WebService / ...
+    operations: List[str] = field(default_factory=list)
+    guid: str = ""
+
+    @property
+    def connection_display(self) -> str:
+        if self.conn_name and self.conn_type:
+            return f"{self.conn_name} ({self.conn_type})"
+        return self.conn_name or self.conn_type
+
+    @property
+    def operation_label(self) -> str:
+        """The operations called, as the endpoint half of a connection row."""
+        return "\n".join(self.operations)
+
+
+@dataclass
 class Mapping:
     """A ``m_*`` mapping asset - the transformation graph behind a task."""
 
@@ -183,6 +214,9 @@ class Mapping:
     #: a mapping synthesised from a process step never had one, so counting it
     #: as missing would report a hole that does not exist.
     diagram_expected: bool = True
+    #: Business services this mapping calls. Populated from the mapping's own
+    #: ``references`` list, which names them where the graph does not.
+    web_services: List[WebService] = field(default_factory=list)
 
     def by_kind(self, kind: str) -> List[Transformation]:
         return [t for t in self.transformations if t.kind == kind]

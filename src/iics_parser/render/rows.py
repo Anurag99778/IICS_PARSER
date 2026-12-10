@@ -108,6 +108,26 @@ def _object_pairs(step: Step) -> List[ObjectPair]:
     if task is None:
         return []
 
+    if task.task_type == "FILE_LISTENER":
+        src = task.source
+        if src is None:
+            return []
+        # A listener has one side - the directory it watches - and no target:
+        # it releases the flow rather than writing anything.
+        obj = [src.directory] if src.directory else []
+        if src.pattern_label:
+            obj.append(f"File pattern: {src.pattern_label}")
+        notes = [n for n in (task.schedule and f"Polls: {task.schedule}",) if n]
+        if src.after_pickup:
+            notes.append(f"File after pickup: {src.after_pickup}")
+        notes.extend(src.action_properties)
+        notes.extend(task.options)
+        return [ObjectPair(
+            source_connection=src.connection_display,
+            source_object="\n".join(obj),
+            notes="\n".join(notes),
+        )]
+
     if task.task_type == "MI_TASK":
         src, tgt = task.source, task.target
         if not src and not tgt:
@@ -445,6 +465,16 @@ def connection_detail_rows(integration: Integration) -> List[List[str]]:
         if task is None:
             continue
 
+        if task.task_type == "FILE_LISTENER":
+            src = task.source
+            rows.append([
+                step.seq, step.title, "", "",
+                src.connection_display if src else "",
+                _listener_endpoint(task),
+                "", "",
+            ])
+            continue
+
         if task.task_type == "MI_TASK":
             src, tgt = task.source, task.target
             rows.append([
@@ -487,7 +517,28 @@ def connection_detail_rows(integration: Integration) -> List[List[str]]:
                 _schema_label(schemas, lookup, None),
                 lookup.connection_display, _object_label(lookup), "", "",
             ])
+
+        # A web-service call reaches outside the mapping through a business
+        # service, so it owns a connection no source or target column shows.
+        # It sits in the target columns because the mapping sends to it.
+        for service in mapping.web_services:
+            rows.append([
+                step.seq, step.title,
+                f"{mapping.name} (Web service {service.name})", "", "", "",
+                service.connection_display, service.operation_label,
+            ])
     return rows
+
+
+def _listener_endpoint(task) -> str:
+    """The directory a file listener watches, with pattern and polling."""
+    src = task.source
+    parts = [src.directory] if src and src.directory else []
+    if src and src.pattern_label:
+        parts.append(f"File pattern: {src.pattern_label}")
+    if task.schedule:
+        parts.append(f"Polls: {task.schedule}")
+    return "\n".join(parts)
 
 
 def _file_endpoint(side) -> str:

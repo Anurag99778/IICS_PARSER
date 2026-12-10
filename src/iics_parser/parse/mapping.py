@@ -71,9 +71,16 @@ _KIND_BY_CLASS = {
     "tmplrank.TmplRank": "Rank",
     "tmpljava.TmplJava": "Java",
     "tmplwebservice.TmplWebService": "Web Service",
+    # The current Web Services transformation. Named for the hierarchical
+    # request/response document it hands to a business service, which is
+    # where its endpoint and connection actually live - see
+    # :func:`_business_service_refs`.
+    "tmplhierarchy.TmplHierarchy": "Web Service",
     "tmplhierarchyparser.TmplX2r": "Hierarchy Parser",
     "tmplx2r.TmplX2r": "Hierarchy Parser",
     "tmplr2x.TmplR2x": "Hierarchy Builder",
+    # Relational-to-hierarchical, the same job as TmplR2x.
+    "tmplr2h.TmplR2h": "Hierarchy Builder",
     "tmplvelocity.TmplVelocity": "Structure Parser",
     "tmplupdatestrategy.TmplUpdateStrategy": "Update Strategy",
     "tmpltransaction.TmplTransaction": "Transaction Control",
@@ -95,6 +102,8 @@ def parse_mapping(asset: Asset, connections: Dict[str, "Connection"],
     """
     warnings = warnings if warnings is not None else []
     mapping = Mapping(name=asset.name, description=asset.description, guid=asset.guid)
+    # Recorded for :mod:`build`, which holds the business-service index.
+    mapping._bservice_refs = _business_service_refs(asset)  # type: ignore[attr-defined]
 
     graph = _load_graph(asset)
     if graph is None:
@@ -119,6 +128,33 @@ def parse_mapping(asset: Asset, connections: Dict[str, "Connection"],
 
     mapping.preview_image = _extract_preview(asset, image_dir)
     return mapping
+
+
+def _business_service_refs(asset: Asset) -> List[str]:
+    """GUIDs of the business services this mapping calls.
+
+    ``mappingTemplate.json`` carries the mapping's own reference list, and it
+    is the only place a called business service is named - the graph shows the
+    call as an ordinary Hierarchy transformation with no connection on it. A
+    ``businessOperation`` reference is spelled ``<serviceGuid>@<operation>``,
+    so both reference types reduce to the service GUID the same way.
+    """
+    records = asset.load_json("mappingTemplate.json") or []
+    if isinstance(records, dict):
+        records = [records]
+    refs: List[str] = []
+    for record in records:
+        if not isinstance(record, dict):
+            continue
+        for ref in record.get("references") or []:
+            if not isinstance(ref, dict):
+                continue
+            if ref.get("refType") not in ("businessService", "businessOperation"):
+                continue
+            guid = str(ref.get("refObjectId", "")).lstrip("@").split("@")[0]
+            if guid and guid not in refs:
+                refs.append(guid)
+    return refs
 
 
 # --------------------------------------------------------------------- graph

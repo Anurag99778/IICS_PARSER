@@ -7,7 +7,8 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 from ..extract.package import ExportPackage
-from ..model.ir import Connection, Integration, Step, Task
+from ..model.ir import (Connection, Integration, Mapping, Step, Task,
+                        TaskParameter, WebService)
 from . import assets as asset_parsers
 from .mapping import parse_mapping
 from .process import parse_ai_connection, parse_process
@@ -38,7 +39,28 @@ def build_integration(package: ExportPackage,
             warnings.append(f"{asset.name}: could not read connection.json")
     conn_index = asset_parsers.build_connection_index(integration.connections)
 
-    # 2. Mappings (the transformation graphs).
+    # 2. Business services - the REST/SOAP endpoints mappings call mid-stream.
+    #    Read before the mappings so each mapping can claim the ones it names.
+    services_by_guid: Dict[str, WebService] = {}
+    for asset in package.by_type("BSERVICE"):
+        service = asset_parsers.parse_business_service(asset)
+        if service is None:
+            warnings.append(f"{asset.name}: could not read businessService.json")
+            continue
+        # parse_business_service leaves the raw connection GUID in conn_name;
+        # only here is the connection index available to resolve it.
+        conn = conn_index.get(service.conn_name)
+        if conn is not None:
+            service.conn_name, service.conn_type = conn.name, conn.conn_type
+        else:
+            warnings.append(
+                f"Business service '{service.name}' uses connection "
+                f"{service.conn_name}, which is not in this package")
+            service.conn_name, service.conn_type = "", ""
+        if service.guid:
+            services_by_guid[service.guid] = service
+
+    # 3. Mappings (the transformation graphs).
     mappings_by_guid: Dict[str, "object"] = {}
     mappings_by_name: Dict[str, "object"] = {}
     for asset in package.by_type("DTEMPLATE"):
@@ -48,7 +70,9 @@ def build_integration(package: ExportPackage,
             mappings_by_guid[mapping.guid] = mapping
         mappings_by_name[mapping.name] = mapping
 
-    # 3. Tasks, linked to their mapping.
+    _attach_web_services(integration.mappings, services_by_guid, warnings)
+
+    # 4. Tasks, linked to their mapping.
     tasks_by_name: Dict[str, Task] = {}
     for asset in package.by_type("MTT"):
         task = asset_parsers.parse_mapping_task(asset)
@@ -81,7 +105,15 @@ def build_integration(package: ExportPackage,
         integration.tasks.append(task)
         tasks_by_name[task.name] = task
 
-    # 4. Taskflow - gives execution order and step-level parameters.
+    for asset in package.by_type("MI_FILE_LISTENER"):
+        task = asset_parsers.parse_file_listener(asset)
+        if not task:
+            warnings.append(f"{asset.name}: could not read file listener payload")
+            continue
+        integration.tasks.append(task)
+        tasks_by_name[task.name] = task
+
+    # 5. Taskflow - gives execution order and step-level parameters.
     taskflows = package.by_type("TASKFLOW")
     if taskflows:
         root = _root_taskflow(package, taskflows)
@@ -90,7 +122,7 @@ def build_integration(package: ExportPackage,
         meta, steps = parse_taskflow(root.path, warnings)
         integration.meta = meta
         integration.steps = steps
-        _resolve_step_tasks(steps, tasks_by_name, warnings)
+        _resolve_step_tasks(steps, tasks_by_name, warnings, package)
 
         # Every other taskflow in the package is documented too, continuing the
         # sequence under its own label. Analysing only the first left the
@@ -105,7 +137,7 @@ def build_integration(package: ExportPackage,
                 step.seq = f"S{offset}.{step.seq}"
                 step.branch = step.branch or asset.name
                 step.depth += 1
-            _resolve_step_tasks(sub_steps, tasks_by_name, warnings)
+            _resolve_step_tasks(sub_steps, tasks_by_name, warnings, package)
             integration.steps.extend(sub_steps)
 
         if others:
@@ -410,17 +442,69 @@ def _process_project(asset, package: ExportPackage) -> str:
     return path.split("/")[0] if path else package.project_name
 
 
+def _attach_web_services(mappings: List[Mapping],
+                         services_by_guid: Dict[str, WebService],
+                         warnings: List[str]) -> None:
+    """Give each mapping the business services it names.
+
+    The reference is by GUID and lives on the mapping, not on the service, so
+    the link can only be made once both have been read.
+    """
+    for mapping in mappings:
+        for guid in getattr(mapping, "_bservice_refs", ()) or ():
+            service = services_by_guid.get(guid)
+            if service is None:
+                warnings.append(
+                    f"{mapping.name}: calls business service {guid}, which is "
+                    f"not in this package")
+                continue
+            if service not in mapping.web_services:
+                mapping.web_services.append(service)
+
+
 def _resolve_step_tasks(steps: List[Step], tasks_by_name: Dict[str, Task],
-                        warnings: List[str]) -> None:
-    """Point each step at the task asset it runs."""
+                        warnings: List[str],
+                        package: Optional[ExportPackage] = None) -> None:
+    """Point each step at the task asset it runs.
+
+    A taskflow writes the step's "Task Name" whether or not it names an asset:
+    a command step or a file-watch step puts its own label there. The package
+    settles it. A value naming nothing is a label, and is kept as a parameter
+    so the step still reads correctly - reporting it as an unresolved task
+    reference would be wrong, and dropping it would lose what the step does.
+    """
+    declared = package.object_types if package is not None else {}
+    unreadable: Dict[str, str] = {}
+
     for step in steps:
-        if not step.task_name:
+        name = step.task_name
+        if not name:
             continue
-        step.task = tasks_by_name.get(step.task_name)
-        if step.task is None:
+
+        step.task = tasks_by_name.get(name)
+        if step.task is not None:
+            continue
+
+        obj_type = declared.get(name)
+        if obj_type:
+            # The package holds it; this parser cannot read that type yet.
+            unreadable.setdefault(name, obj_type)
+            continue
+
+        if declared:
+            step.parameters.insert(0, TaskParameter(
+                name="Step label", value=name, path=step.title, source="label"))
+            step.task_name = ""
+        else:
             warnings.append(
-                f"Step '{step.title}': task {step.task_name} not in package"
+                f"Step '{step.title}': task {name} not in package"
             )
+
+    for name in sorted(unreadable):
+        warnings.append(
+            f"Step reference '{name}' is a {unreadable[name]} asset in this "
+            f"package that could not be read, so what it does is not described"
+        )
 
 
 def _root_taskflow(package: ExportPackage, taskflows: List):

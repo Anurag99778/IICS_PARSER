@@ -191,6 +191,29 @@ def _upstream_rows(integration: Integration) -> List[List[str]]:
     """
     rows: List[List[str]] = []
     for task in _ordered_tasks(integration):
+        if task.task_type == "FILE_LISTENER":
+            src = task.source
+            if not src:
+                continue
+            protocol = [f"Source: {src.connection_display}"] if src.connection_display else []
+            if task.schedule:
+                protocol.append(f"Polls: {task.schedule}")
+            obj = []
+            if src.directory:
+                obj.append(f"Watched Directory: {src.directory}")
+            if src.pattern_label:
+                obj.append(f"File Pattern: {src.pattern_label}")
+            notes = [task.description] if task.description else []
+            notes.append("Releases the taskflow when a matching file arrives")
+            if src.after_pickup:
+                notes.append(f"File after pickup: {src.after_pickup}")
+            notes.extend(task.options)
+            rows.append([str(len(rows) + 1), task.name,
+                         src.connection_name or "File Listener",
+                         "\n".join(protocol), "\n".join(obj), "File Listener",
+                         "\n".join(notes) or "-"])
+            continue
+
         if task.task_type == "MI_TASK":
             src = task.source
             if not src:
@@ -280,6 +303,19 @@ def _downstream_rows(integration: Integration) -> List[List[str]]:
                 str(len(rows) + 1), target.connection_type or "-", task.name,
                 target.connection_display, _qualified(target) or target.name,
                 "Target", "\n".join(notes) or "-",
+            ])
+
+        # An outbound REST/SOAP call is a target in every sense a migration
+        # cares about, but it leaves through a business service rather than a
+        # target adapter, so it has to be listed in its own right.
+        for service in mapping.web_services:
+            notes = [f"Called by mapping {mapping.name}"]
+            if service.operations:
+                notes.append("Operation: " + ", ".join(service.operations))
+            rows.append([
+                str(len(rows) + 1), service.conn_type or service.service_type or "-",
+                task.name, service.connection_display, service.name,
+                "Web Service", "\n".join(notes),
             ])
     return rows or [["1", PLACEHOLDER, "", "", "", "", ""]]
 

@@ -431,3 +431,170 @@ def write_multi_taskflow_package(path: Path, *, project: str = "Finance",
             "exportedObjects": objects,
         }))
     return path
+
+
+# ------------------------------------ business services and file listeners
+
+#: A taskflow with three steps, two of them the shapes that used to be lost:
+#: a file-listener reference, and a bare ``<service>`` the link graph never
+#: reaches (the step is wired to nothing, which a real export does carry after
+#: an edit). ``n3`` has no inbound link on purpose.
+_SERVICE_TASKFLOW = """<?xml version="1.0" encoding="UTF-8"?>
+<aetgt:getResponse xmlns:aetgt="http://schemas.active-endpoints.com/appmodules/repository/2010/10/avrepository.xsd"
+                   xmlns:types1="http://schemas.active-endpoints.com/appmodules/repository/2010/10/avrepository.xsd">
+  <types1:Item>
+    <types1:Name>{flow}</types1:Name>
+    <types1:VersionLabel>1.0</types1:VersionLabel>
+    <types1:ModifiedBy>designer@example.com</types1:ModifiedBy>
+    <types1:ModificationDate>2025-03-02T09:10:11Z</types1:ModificationDate>
+    <types1:Entry>
+      <taskflow xmlns="http://schemas.active-endpoints.com/appmodules/screenflow/2010/10/avosScreenflow.xsd"
+                name="{flow}" displayName="{flow}">
+        <flow id="f1">
+          <start id="n0"><link id="l0" targetId="n1"/></start>
+          <service id="n1">
+            <title>{listener}</title>
+            <serviceName>ICSExecuteDataTask</serviceName>
+            <serviceInput>
+              <parameter name="Task Name">{listener}</parameter>
+            </serviceInput>
+            <link id="l1" targetId="n2"/>
+          </service>
+          <service id="n2">
+            <title>{task}</title>
+            <serviceName>ICSExecuteDataTask</serviceName>
+            <serviceInput>
+              <parameter name="Task Name">{task}</parameter>
+            </serviceInput>
+            <link id="l2" targetId="n4"/>
+          </service>
+          <service id="n3">
+            <title>{orphan}</title>
+            <serviceName>ICSExecuteDataTask</serviceName>
+            <serviceInput>
+              <parameter name="Task Name">{orphan}</parameter>
+            </serviceInput>
+          </service>
+          <end id="n4"/>
+        </flow>
+      </taskflow>
+    </types1:Entry>
+  </types1:Item>
+</aetgt:getResponse>
+"""
+
+
+def file_listener_dat(name: str = "fw_DROPBOX",
+                      conn_name: str = "cn_SFTP_EDI",
+                      conn_type: str = "Advanced SFTP V2") -> str:
+    """A ``*.MI_FILE_LISTENER.dat`` payload - plain JSON despite the suffix."""
+    return json.dumps({
+        "name": name, "icsGuid": "LSNR0001", "type": "FILE",
+        "status": "ENABLE", "agentGroup": "AG-EDI",
+        "connection": {"type": conn_type, "name": conn_name,
+                       "connId": "010OB80B00000000001O"},
+        "rules": [{"folderPath": "/edi/inbound",
+                   "filePattern": "ORDERS_*.csv",
+                   "patternType": "wildcard",
+                   "postAction": "ARCHIVE",
+                   "recursive": False, "mandatory": True}],
+        "triggerDefinition": {"type": "DAILY_WITH_INTERVAL",
+                              "timezone": "America/Chicago",
+                              "frequency": 5, "frequencyUnit": "MINUTES",
+                              "startsAt": "0600", "endsAt": "2200"},
+        "stopWhenRulesMet": False,
+    })
+
+
+def business_service_json(name: str = "bs_ORDER_POST",
+                          conn_guid: str = "CONN_REST",
+                          operation: str = "p_OrderPostOperation") -> str:
+    """A ``businessService.json`` - where an outbound REST endpoint is defined."""
+    return json.dumps([{
+        "@type": "businessService", "id": "@1", "name": name,
+        "type": "WebService", "connectionId": f"@{conn_guid}",
+        "businessOperations": [{
+            "@type": "businessOperation",
+            "id": f"@BSVC0001@{operation}",
+            "originName": operation, "name": operation,
+        }],
+    }])
+
+
+def write_service_package(path: Path, *, project: str = "Orders") -> Path:
+    """An export whose integration leaves through a business service.
+
+    Holds the three things a Data Integration export can carry that the
+    mapping graph alone never explains: a file listener that starts the flow, a
+    business service that owns the outbound REST connection, and a step the
+    link graph cannot reach.
+    """
+    path = Path(path)
+    flow, task, orphan = "tf_ORDERS", "mct_ORDER_POST", "mct_ORDER_AUDIT"
+    listener = "fw_DROPBOX"
+
+    objects: List[Dict] = [
+        _exported("cn_SFTP_EDI", "Connection", "CONN_SFTP", "/SYS"),
+        _exported("cn_REST_ORDERS", "Connection", "CONN_REST", "/SYS"),
+        _exported(flow, "TASKFLOW", "TF00001", f"/Explore/{project}"),
+        _exported(listener, "MI_FILE_LISTENER", "LSNR0001", f"/Explore/{project}"),
+        _exported("bs_ORDER_POST", "BSERVICE", "BSVC0001", f"/Explore/{project}"),
+    ]
+
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as pkg:
+        pkg.writestr("SYS/cn_SFTP_EDI.Connection.zip", _asset_zip({
+            "connection.json": json.dumps([connection(
+                "cn_SFTP_EDI", "Advanced SFTP V2", "CONN_SFTP")])}))
+        pkg.writestr("SYS/cn_REST_ORDERS.Connection.zip", _asset_zip({
+            "connection.json": json.dumps([connection(
+                "cn_REST_ORDERS", "REST V2", "CONN_REST")])}))
+
+        pkg.writestr(f"Explore/{project}/{flow}.TASKFLOW.xml",
+                     _SERVICE_TASKFLOW.format(flow=flow, task=task,
+                                              orphan=orphan, listener=listener))
+        pkg.writestr(f"Explore/{project}/{listener}.MI_FILE_LISTENER.dat",
+                     file_listener_dat(listener))
+        pkg.writestr(f"Explore/{project}/bs_ORDER_POST.BSERVICE.zip", _asset_zip({
+            "businessService.json": business_service_json()}))
+
+        # Two mappings: the one the reachable step runs calls the business
+        # service; the one the orphan step runs does not.
+        for index, (mapping_name, task_name, refs) in enumerate((
+            ("m_ORDER_POST", task, [{"@type": "reference",
+                                     "refObjectId": "@BSVC0001",
+                                     "refType": "businessService"}]),
+            ("m_ORDER_AUDIT", orphan, []),
+        ), start=1):
+            guid = f"MAP{index:05d}"
+            objects += [
+                _exported(mapping_name, "DTEMPLATE", guid, f"/Explore/{project}"),
+                _exported(task_name, "MTT", f"TASK{index:04d}", f"/Explore/{project}"),
+            ]
+            pkg.writestr(f"Explore/{project}/{mapping_name}.DTEMPLATE.zip",
+                         _asset_zip({
+                             "mappingTemplate.json": json.dumps([{
+                                 "@type": "mappingTemplate", "id": "@1",
+                                 "name": mapping_name, "assetFrsGuid": guid,
+                                 "references": refs,
+                             }]),
+                             "fileRecord.json": json.dumps([
+                                 {"id": "@3", "type": "IMFOBJECT"},
+                                 {"id": "@2", "type": "IMAGE"},
+                             ]),
+                             "bin/@3.bin": json.dumps(mapping_graph(
+                                 source_object=f"STG_{mapping_name[2:]}",
+                                 target_object=f"DW_{mapping_name[2:]}")),
+                             "bin/@2.bin": PREVIEW_JPEG,
+                         }))
+            pkg.writestr(f"Explore/{project}/{task_name}.MTT.zip",
+                         _asset_zip({"mtTask.json": json.dumps([{
+                             "name": task_name, "frsGuid": f"TASK{index:04d}",
+                             "mappingId": f"@{guid}",
+                         }])}))
+
+        pkg.writestr("exportMetadata.v2.json", json.dumps({
+            "name": f"{flow}-1787142080634",
+            "sourceOrgId": "ORG1", "sourceOrgName": "ACME_DEV",
+            "exportedObjects": objects,
+        }))
+    return path

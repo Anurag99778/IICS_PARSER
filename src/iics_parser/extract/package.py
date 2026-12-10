@@ -168,6 +168,22 @@ class ExportPackage:
             ))
 
     @property
+    def object_types(self) -> Dict[str, str]:
+        """Every object the package declares, name -> type.
+
+        Covers types this parser cannot read, which is the point: a step may
+        reference a file listener or a business service, and "we hold that
+        asset but cannot read it" is a different answer from "no such thing
+        in this package".
+        """
+        out: Dict[str, str] = {}
+        for obj in self.listed_objects:
+            name, obj_type = obj.get("objectName", ""), obj.get("objectType", "")
+            if name:
+                out.setdefault(name, obj_type)
+        return out
+
+    @property
     def listed_objects(self) -> List[Dict[str, str]]:
         """Objects the package says it contains, from metadata or the CSV."""
         objs = self.metadata.get("exportedObjects") or []
@@ -215,12 +231,14 @@ _SUFFIXES = [
     (".PROCESS.xml", "PROCESS"),
     (".AI_CONNECTION.xml", "AI_CONNECTION"),
     (".AI_SERVICE_CONNECTOR.xml", "AI_SERVICE_CONNECTOR"),
+    (".MI_FILE_LISTENER.dat", "MI_FILE_LISTENER"),
     (".MI_TASK.dat", "MI_TASK"),
     (".Project.json", "Project"),
     (".DTEMPLATE", "DTEMPLATE"),
     (".MTT", "MTT"),
     (".Connection", "Connection"),
     (".HSCHEMA", "HSCHEMA"),
+    (".BSERVICE", "BSERVICE"),
     (".AgentGroup", "AgentGroup"),
 ]
 
@@ -229,7 +247,8 @@ _SUFFIXES = [
 _CONTAINER_TYPES = {"Folder", "Project"}
 
 #: Types that carry the content the analysis is built from.
-_PARSEABLE_TYPES = {"TASKFLOW", "DTEMPLATE", "MTT", "MI_TASK", "PROCESS"}
+_PARSEABLE_TYPES = {"TASKFLOW", "DTEMPLATE", "MTT", "MI_TASK", "PROCESS",
+                    "MI_FILE_LISTENER", "BSERVICE"}
 
 
 def _classify(path: Path) -> tuple:

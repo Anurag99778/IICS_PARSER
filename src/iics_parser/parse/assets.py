@@ -5,7 +5,8 @@ from __future__ import annotations
 from typing import Dict, List, Optional
 
 from ..extract.package import Asset
-from ..model.ir import Connection, FileOperation, Task, TaskParameter
+from ..model.ir import (Connection, FileOperation, Task, TaskParameter,
+                        WebService)
 
 
 #: Internal connector names -> the label people use in the analysis documents.
@@ -150,6 +151,141 @@ def parse_mass_ingestion(asset: Asset) -> Optional[Task]:
         action_properties=detail,
     )
     return task
+
+
+#: ``triggerDefinition.frequencyUnit`` as a reader would say it.
+_UNIT_LABELS = {"MINUTES": "minutes", "HOURS": "hours", "DAYS": "days",
+                "SECONDS": "seconds"}
+
+
+def _listener_schedule(trigger: dict) -> str:
+    """How often a file listener looks, in one sentence.
+
+    The trigger is spread over eight fields and means nothing read one at a
+    time. A migration has to reproduce the polling interval and the window it
+    runs in, so they are stated together or not at all.
+    """
+    if not trigger:
+        return ""
+    parts = [_titlecase(str(trigger.get("type", "") or "").replace("_", " ").lower())]
+    freq, unit = trigger.get("frequency"), str(trigger.get("frequencyUnit", "") or "")
+    if freq and unit:
+        label = _UNIT_LABELS.get(unit.upper(), unit.lower())
+        parts.append(f"every {freq} {label}")
+    window = [_clock(trigger.get("startsAt")), _clock(trigger.get("endsAt"))]
+    if all(window):
+        parts.append("between %s and %s" % tuple(window))
+    if trigger.get("timezone"):
+        parts.append(f"({trigger['timezone']})")
+    return " ".join(p for p in parts if p)
+
+
+def _clock(value) -> str:
+    """``"0000"`` -> ``00:00``. Left alone if it is not a 4-digit time."""
+    text = str(value or "").strip()
+    return f"{text[:2]}:{text[2:]}" if len(text) == 4 and text.isdigit() else text
+
+
+def parse_file_listener(asset: Asset) -> Optional[Task]:
+    """Read a ``fw_*.MI_FILE_LISTENER.dat`` file (plain JSON despite the suffix).
+
+    A file listener is what makes a taskflow start: it watches one directory on
+    one connection for files matching a pattern and releases the flow when they
+    land. Taskflow steps reference it by name like any other task, so leaving it
+    unread both breaks those references and hides the directory, the file
+    pattern and the polling interval - the three things a migration must
+    reproduce to trigger the rebuilt flow at the right moment.
+    """
+    data = _load_dat(asset)
+    if not isinstance(data, dict):
+        return None
+
+    conn = data.get("connection") or {}
+    task = Task(
+        name=data.get("name", asset.name),
+        task_type="FILE_LISTENER",
+        description=(data.get("description") or asset.description or "").strip(),
+        guid=data.get("icsGuid", "") or asset.guid,
+        runtime_environment=data.get("agentGroup", "") or "",
+        schedule=_listener_schedule(data.get("triggerDefinition") or {}),
+    )
+
+    status = str(data.get("status", "") or "").upper()
+    if status and status != "ENABLE":
+        # A disabled listener means the flow it fronts does not start at all,
+        # which changes what the migration has to switch on.
+        task.options.append(f"Listener status: {_titlecase(status)}")
+    if _is_true(data.get("stopWhenRulesMet")):
+        task.options.append("Stops when rules are met")
+
+    rules = [r for r in (data.get("rules") or []) if isinstance(r, dict)]
+    first = rules[0] if rules else {}
+    task.source = FileOperation(
+        connection_name=conn.get("name", "") or "",
+        connection_type=_conn_type(conn),
+        directory=first.get("folderPath", "") or "",
+        file_pattern=first.get("filePattern", "") or "",
+        # IICS writes this one lowercase ("wildcard"), unlike the
+        # SCREAMING_CASE it uses elsewhere, so _titlecase leaves it alone.
+        file_pattern_type=(first.get("patternType", "") or "").capitalize(),
+        after_pickup=_titlecase(first.get("postAction", "") or ""),
+    )
+    if _is_true(first.get("recursive")):
+        task.options.append("Watches sub-folders")
+    if _is_true(first.get("mandatory")):
+        task.options.append("File is mandatory")
+    # A listener may watch several patterns. The first fills the source
+    # columns; the rest are listed so none is silently dropped.
+    for extra in rules[1:]:
+        task.source.action_properties.append(
+            "Also watches · %s: %s" % (extra.get("folderPath", "?"),
+                                       extra.get("filePattern", "?")))
+    return task
+
+
+def parse_business_service(asset: Asset) -> Optional[WebService]:
+    """Read ``businessService.json`` from an expanded ``bs_*.BSERVICE`` asset.
+
+    This is where an outbound REST or SOAP endpoint is actually defined. The
+    mapping that calls it only references it by GUID, so without this the
+    connection behind every web-service call is missing from the analysis.
+    """
+    data = asset.load_json("businessService.json")
+    if data is None:
+        return None
+    obj = data[0] if isinstance(data, list) and data else data
+    if not isinstance(obj, dict):
+        return None
+
+    return WebService(
+        name=obj.get("name", asset.name),
+        service_type=obj.get("type", "") or "",
+        guid=asset.guid,
+        # Resolved to a connection name by :mod:`build`, which holds the index.
+        conn_name=str(obj.get("connectionId", "") or "").lstrip("@"),
+        operations=[
+            op.get("name") or op.get("originName") or ""
+            for op in (obj.get("businessOperations") or [])
+            if op.get("name") or op.get("originName")
+        ],
+    )
+
+
+def _load_dat(asset: Asset):
+    """Load a ``*.dat`` asset that is really a JSON file, directory or not."""
+    data = asset.load_json(asset.path.name)
+    if data is not None:
+        return data
+    try:
+        import json
+        with asset.path.open(encoding="utf-8-sig") as fh:
+            return json.load(fh)
+    except Exception:
+        return None
+
+
+def _is_true(value) -> bool:
+    return str(value).strip().lower() == "true"
 
 
 def _conn_type(conn: dict) -> str:
