@@ -19,7 +19,13 @@ RUN useradd --create-home --uid 10001 parser \
 
 COPY --from=build /opt/venv /opt/venv
 
-ENV PATH="/opt/venv/bin:$PATH" \
+# The commit this image is built from, surfaced by /health. Declared here,
+# below the venv copy, so changing it rebuilds only the trivial layers that
+# follow rather than the pip install above.
+ARG GIT_SHA=unknown
+
+ENV BUILD_SHA=$GIT_SHA \
+    PATH="/opt/venv/bin:$PATH" \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     WORK_DIR=/data/jobs \

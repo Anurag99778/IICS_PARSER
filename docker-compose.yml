@@ -2,6 +2,11 @@
 #
 #   docker compose up -d --build
 #
+# To stamp the image with the commit it was built from, so /health can report
+# it, build with the SHA in the environment:
+#
+#   GIT_SHA=$(git rev-parse --short HEAD) docker compose up -d --build
+#
 # Then open  http://<server-ip>/parserIICS
 #
 # nginx owns port 80 and forwards /parserIICS to the app, so the rest of the
@@ -9,7 +14,12 @@
 
 services:
   app:
-    build: .
+    build:
+      context: .
+      args:
+        # Left "unknown" on a plain build; /health still reports a code
+        # fingerprint, which distinguishes one build from another regardless.
+        GIT_SHA: ${GIT_SHA:-unknown}
     image: iics-parser:latest
     restart: unless-stopped
     environment:

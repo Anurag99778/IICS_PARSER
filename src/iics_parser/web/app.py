@@ -26,7 +26,7 @@ from flask import (Flask, abort, render_template, request, send_file,
                    send_from_directory, url_for)
 from werkzeug.utils import secure_filename
 
-from .. import coverage
+from .. import buildinfo, coverage
 from ..enrich import ai as ai_enrich
 from ..enrich.overrides import load_overrides
 from ..pipeline import Result, process
@@ -51,7 +51,11 @@ def create_app() -> Flask:
 
     @app.get("/health")
     def health():
-        return {"status": "ok", "ai": ai_enrich.is_available()}
+        # Carries the build identity too: a container is built from a source
+        # copy with no .git, so without this there is no way to tell from the
+        # browser whether a rebuild actually picked the new code up.
+        return {"status": "ok", "ai": ai_enrich.is_available(),
+                **buildinfo.summary()}
 
     @app.get("/")
     def index():
